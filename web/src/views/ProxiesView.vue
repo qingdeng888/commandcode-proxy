@@ -282,6 +282,31 @@ async function setBinding(keyId, mode, proxyId) {
   }
 }
 
+/** 池里第一条可用代理（启用且健康优先），切到「固定」时作为默认落点。 */
+function firstEnabledProxyId() {
+  const list = state.list.filter((t) => t.enabled)
+  const healthy = list.find((t) => t.healthy)
+  return (healthy || list[0] || {}).id || ''
+}
+
+/**
+ * 模式下拉：切到「固定」时立刻带上一条代理，避免「先选模式 → 后端报没指定代理 → 下拉还没出现」的死锁。
+ * 后端同样会在缺省时自动挑一条，这里只是让界面一次点击就到位。
+ */
+function onModeChange(b, mode) {
+  const keyId = keyIdOf(b)
+  if (mode === 'bind') {
+    const pid = b.proxyId || firstEnabledProxyId()
+    if (!pid) {
+      toast.error('代理池为空，请先添加并启用一条代理')
+      return
+    }
+    setBinding(keyId, 'bind', pid)
+    return
+  }
+  setBinding(keyId, mode, '')
+}
+
 function keyIdOf(binding) {
   return binding && binding.keyId ? binding.keyId : ''
 }
@@ -515,7 +540,8 @@ onMounted(async () => {
       <div class="section-body">
         <div class="hint">
           <strong>自动</strong>：按 <code>i % N</code> 静态分配，代理故障时转移到最空闲的健康代理，恢复后自动迁回。<br />
-          <strong>固定</strong>：始终走指定的那一条，故障也不迁移（要保证「这个号只从这个 IP 出去」时用它）。<br />
+          <strong>固定</strong>：优先始终走指定的那一条；那条连不上时临时转移到健康代理（请求不会因此失败），
+          它恢复健康后自动迁回 —— 要保证「这个号优先从这个 IP 出去」时用它。<br />
           <strong>每次轮换</strong>：每次尝试都重新挑一条健康代理 —— 要的就是每次换 IP。
         </div>
       </div>
@@ -546,7 +572,7 @@ onMounted(async () => {
                 <select
                   :value="b.mode"
                   :disabled="!keyIdOf(b) || busy.rowId === keyIdOf(b)"
-                  @change="setBinding(keyIdOf(b), $event.target.value, b.proxyId)"
+                  @change="onModeChange(b, $event.target.value)"
                 >
                   <option value="auto">自动（静态分配 + 故障转移）</option>
                   <option value="bind">固定到指定代理</option>
@@ -560,6 +586,7 @@ onMounted(async () => {
                   :disabled="busy.rowId === keyIdOf(b)"
                   @change="setBinding(keyIdOf(b), 'bind', $event.target.value)"
                 >
+                  <option v-if="!b.proxyId" value="" disabled>请选择代理</option>
                   <option v-for="t in state.list.filter((x) => x.enabled)" :key="t.id" :value="t.id">{{ t.address }}</option>
                 </select>
                 <span v-else class="hint">—</span>
@@ -568,6 +595,9 @@ onMounted(async () => {
                 <template v-if="b.proxyAddress">
                   {{ b.proxyAddress }}
                   <span v-if="b.proxyHealthy === false" class="text-danger">（不健康）</span>
+                  <span v-if="b.failedOver && b.mode === 'bind'" class="text-warn">
+                    · 临时转移自 {{ b.boundProxyAddress }}，恢复后自动迁回
+                  </span>
                 </template>
                 <template v-else>每次轮换（不固定）</template>
               </td>

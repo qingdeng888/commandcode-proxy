@@ -10,6 +10,14 @@ import { fileURLToPath } from 'node:url';
 
 export const REPO = dirname(fileURLToPath(import.meta.url)).replace(/[/\\]test$/, '');
 
+// 仓库根目录可能放着一份**真实部署**用的 .env（CC_DATA_DIR=/app/data、真实 ADMIN_PASSWORD…）。
+// lib/config.mjs 在模块加载时会把它注入 process.env，于是每个测试子进程都会读到真实数据目录
+// 与真实口令，「每用例独立沙箱」直接失效（测试还会往真实 data/ 里写）。
+// 这里默认把 .env 指到一个不存在的文件把这条泄漏堵死；需要真 .env 的用例自己设 CC_ENV_FILE。
+if (!process.env.CC_ENV_FILE) {
+  process.env.CC_ENV_FILE = join(tmpdir(), 'ccp-test-no-dotenv');
+}
+
 // ── 挂起保护 ──────────────────────────────────────────────
 // 不能用 --test-timeout：Node 18 没有该选项（20.11 才加入），加了会让
 // engines 下限直接跑不起来。改用启动一个 unref 的定时器，进程若因泄漏
@@ -128,12 +136,16 @@ export async function startProxy({ upstreamPort, env = {}, cwd, execArgv = [] } 
     // 发请求，模板若带上口令会直接进入严格鉴权模式。
     seedConfig(workdir);
   }
+  const childEnv = { ...process.env, PORT: String(port), HOST: '127.0.0.1',
+    CC_API_BASE: 'http://127.0.0.1:' + upstreamPort,
+    CC_USE_PROVIDER_MODELS: 'false',   // 不访问 /provider/v1/models
+    ...env };
+  // CC_ENV_FILE 是上面用来挡住「仓库根 .env」的哨兵，不能继承给子进程 ——
+  // 否则子进程会去找那个不存在的文件，读不到它自己工作目录里的 .env 用例。
+  delete childEnv.CC_ENV_FILE;
   const child = spawn(process.execPath, [...execArgv, 'proxy.mjs'], {
     cwd: workdir,
-    env: { ...process.env, PORT: String(port), HOST: '127.0.0.1',
-      CC_API_BASE: 'http://127.0.0.1:' + upstreamPort,
-      CC_USE_PROVIDER_MODELS: 'false',   // 不访问 /provider/v1/models
-      ...env },
+    env: childEnv,
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   child.stdout.on('data', d => logs.push(d.toString()));

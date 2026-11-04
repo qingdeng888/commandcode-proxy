@@ -201,6 +201,7 @@ select{cursor:pointer;appearance:none;background-image:linear-gradient(45deg,tra
 .text-muted{color:var(--text2)}
 .text-dim{color:var(--text3)}
 .text-danger{color:var(--danger)}
+.text-warn{color:var(--amber)}
 .text-green{color:var(--accent2)}
 .text-amber{color:var(--amber)}
 .text-accent{color:var(--accent)}

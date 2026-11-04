@@ -416,6 +416,119 @@ test('绑定模式：auto / bind / rotate 都记在数据目录，且后台能�
   } finally { await s.close(); }
 });
 
+test('切到「固定」模式不指定代理也能保存：自动落一条，界面再选具体代理', async () => {
+  const s = await startWithProxies({ proxies: ['http://127.0.0.1:19701', 'http://127.0.0.1:19702'] });
+  try {
+    const key = 'user_eeee0000000000000000000000000005';
+    await s.api.post('/keys', { key, label: 'E' });
+    const keys = (await (await s.api.get('/keys')).json()).data.keys.filter(k => k.source === 'ui');
+
+    // 只传 mode，不带 proxyId —— 这正是前端「先选固定模式」时的调用形状
+    const res = await s.api.post('/proxies/binding', { keyId: keys[0].id, mode: 'bind' });
+    const body = await res.json();
+    assert.equal(res.status, 200, '选「固定」本身不该失败：' + JSON.stringify(body));
+    assert.match(body.message, /自动选定/, '要明确告知自动选了哪条');
+
+    const bindings = (await (await s.api.get('/proxies')).json()).data.bindings;
+    assert.equal(bindings[0].mode, 'bind');
+    assert.ok(bindings[0].proxyId, '必须落在一个真实代理上，不能是空绑定');
+    assert.ok(bindings[0].proxyIndex >= 0, '固定模式必须有实际出口位置');
+    assert.ok(bindings[0].boundProxyAddress, '要能回显绑定的是哪一条代理');
+  } finally { await s.close(); }
+});
+
+test('固定模式下绑定代理故障：请求自动转移到健康代理，代理恢复后自动迁回', async () => {
+  // 两条代理：A 可断开，B 始终可用
+  let aBroken = false;
+  const mkToggleProxy = async (getBroken) => {
+    const port = await allocPort();
+    const hits = [];
+    // 明文 http 上游走的是「绝对 URI 转发」，https 才走 CONNECT，两种都要接住
+    const server = http.createServer((req, res) => {
+      hits.push(req.url);
+      if (getBroken()) { res.destroy(); return; }
+      let target;
+      try { target = new URL(req.url); } catch { res.writeHead(405); res.end(); return; }
+      const up = http.request({
+        host: target.hostname, port: target.port || 80,
+        path: target.pathname + target.search, method: req.method, headers: req.headers,
+      }, (ur) => { res.writeHead(ur.statusCode, ur.headers); ur.pipe(res); });
+      up.on('error', () => res.destroy());
+      req.pipe(up);
+    });
+    server.on('connect', (req, clientSocket, head) => {
+      hits.push(req.url);
+      if (getBroken()) { clientSocket.destroy(); return; }
+      const [h, p] = req.url.split(':');
+      const up = net.connect(Number(p || 443), h, () => {
+        clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head?.length) up.write(head);
+        up.pipe(clientSocket); clientSocket.pipe(up);
+      });
+      up.on('error', () => clientSocket.destroy());
+      clientSocket.on('error', () => up.destroy());
+    });
+    await new Promise(r => server.listen(port, '127.0.0.1', r));
+    return { port, hits, url: `http://127.0.0.1:${port}`, close: () => closeServer(server) };
+  };
+
+  const a = await mkToggleProxy(() => aBroken);
+  const b = await mkToggleProxy(() => false);
+  // 后台加了上游 Key 之后数据面只认 2API Key，这里用共享口令客户端凭证
+  const s = await startWithProxies({ proxies: [a.url, b.url], env: { PROXY_KEY: 'client-secret' } });
+  const CLIENT_AUTH = { Authorization: 'Bearer client-secret' };
+  try {
+    const key = 'user_ffff0000000000000000000000000006';
+    await s.api.post('/keys', { key, label: 'F' });
+    const keys = (await (await s.api.get('/keys')).json()).data.keys.filter(k => k.source === 'ui');
+    const pool = (await (await s.api.get('/proxies')).json()).data.proxies.filter(t => t.source === 'config');
+    const proxyA = pool.find(t => t.address.includes(String(a.port)));
+    const proxyB = pool.find(t => t.address.includes(String(b.port)));
+
+    const bindResp = await s.api.post('/proxies/binding', { keyId: keys[0].id, mode: 'bind', proxyId: proxyA.id });
+    assert.equal(bindResp.status, 200, JSON.stringify(await bindResp.clone().json().catch(() => ({}))));
+
+    // 基线：固定走 A
+    let r = await s.proxy.post('/v1/chat/completions', { ...CHAT, stream: true }, CLIENT_AUTH);
+    const firstText = await r.text();
+    assert.ok(a.hits.length > 0,
+      '固定模式下应走绑定的 A；a.hits=' + JSON.stringify(a.hits) +
+      ' b.hits=' + JSON.stringify(b.hits) + ' status=' + r.status + ' body=' + firstText.slice(0, 200));
+
+    // A 断开 → 请求不能失败，应转移给 B
+    aBroken = true;
+    const aBefore = a.hits.length;
+    const bBefore = b.hits.length;
+    r = await s.proxy.post('/v1/chat/completions', { ...CHAT, stream: true }, CLIENT_AUTH);
+    const text = await r.text();
+    assert.ok(r.ok || text.includes('data:'), '固定代理故障时请求必须自动转移，而不是直接失败');
+    assert.ok(b.hits.length > bBefore, '转移目标应当是健康代理 B');
+
+    let bindings = (await (await s.api.get('/proxies')).json()).data.bindings;
+    assert.equal(bindings[0].mode, 'bind', '转移是临时的，模式仍是固定');
+    assert.equal(bindings[0].proxyId, proxyA.id, '绑定目标不能被故障转移改掉');
+    assert.equal(bindings[0].failedOver, true, '前端要能看出「正处在临时转移」');
+    assert.equal(bindings[0].boundProxyAddress, proxyA.address);
+    assert.ok(bindings[0].proxyAddress.includes(String(b.port)), '当前出口应是转移后的 B');
+
+    // A 恢复 → 探测通过 → 自动迁回 A
+    aBroken = false;
+    const tested = await s.api.post('/proxies/test', { id: proxyA.id });
+    assert.equal(tested.status, 200);
+    bindings = (await tested.json()).data.bindings;
+    assert.equal(bindings[0].failedOver, false, '绑定代理恢复后应迁回');
+    assert.equal(bindings[0].proxyAddress, proxyA.address, '迁回后出口应是绑定的 A');
+    assert.equal(bindings[0].proxyId, proxyA.id);
+
+    const aBefore2 = a.hits.length;
+    r = await s.proxy.post('/v1/chat/completions', { ...CHAT, stream: true }, CLIENT_AUTH);
+    await r.text();
+    assert.ok(a.hits.length > aBefore2, '迁回后请求应重新走绑定的 A');
+    void aBefore;
+    void proxyB;
+  } finally { await s.close(); await a.close(); await b.close(); }
+});
+
 test('绑定的代理被停用后，bind 退回 auto（静默失效比退回更糟）', async () => {
   const s = await startWithProxies({ proxies: ['http://127.0.0.1:19401'] });
   try {
