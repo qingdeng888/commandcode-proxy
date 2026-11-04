@@ -244,7 +244,7 @@ docker compose up -d
 | `CC_EMPTY_SYSTEM_PLACEHOLDER` | `true` | 无 system prompt 时发空格占位；`false` 关掉 → `emptySystemPlaceholder` |
 | `CC_MAX_BODY_MB` | `100` | 请求体上限（MB），超限返回 `413` |
 | `CC_MAX_TOOL_IMAGE_MB` | `6` | 单请求内工具截图（base64）总预算，超预算的老图换成占位；`0` 关闭，见[工具截图预算](#工具截图预算) |
-| `CC_STREAM_IDLE_MS` | `30000` | 流式上游读空闲超时，见[上游空闲超时](#上游空闲超时) |
+| `CC_STREAM_IDLE_MS` | `180000` | 流式上游读空闲超时，见[上游空闲超时](#上游空闲超时) |
 | `CC_NONSTREAM_IDLE_MS` | `90000` | 非流式上游读空闲超时（同上）|
 | `CC_UPSTREAM_RETRY_MAX` | `2` | 上游「未吐字前闪断」的内部重试次数；`0` = 关闭，见[上游闪断重试](#上游闪断重试) |
 | `CC_UPSTREAM_RETRY_BASE_MS` | `400` | 重试退避基数（毫秒），实际退避 = base × 尝试序号 |
@@ -964,7 +964,7 @@ curl http://127.0.0.1:3050/v1/responses \
 | `401` | 缺 API Key / 格式不对（Key 必须以 `user_` 开头；通过 `Authorization: Bearer` 或 `x-api-key` 传入）|
 | `404` | 路径不存在 |
 | `413` | 请求体超过 `CC_MAX_BODY_MB`（连接保持可排空，不会直接 reset）|
-| `429` | 零输出 token（仅非流式；流式为 200 + `response.failed`，见「零输出防护」）、流空闲超时（30s 流式 / 90s 非流式）、或上游限流映射 —— 都带 `Retry-After`，SDK 自动退避重试；同一会话连续 3 次超时才提示压缩上下文（按 session 隔离，互不误伤） |
+| `429` | 零输出 token（仅非流式；流式为 200 + `response.failed`，见「零输出防护」）、流空闲超时（180s 流式 / 90s 非流式）、或上游限流映射 —— 都带 `Retry-After`，SDK 自动退避重试；同一会话连续 3 次超时才提示压缩上下文（按 session 隔离，互不误伤） |
 | `502` | CC 上游错误（`fetch failed` 这类连接层失败也走这里）|
 | `503` | 开了 `CC_MAX_INFLIGHT` 且超过在途上限（`type: server_busy`）|
 
@@ -1088,7 +1088,7 @@ Anthropic SDK 通过 `x-api-key` 头鉴权——代理已原生支持（无需 `
 | **设备档案单一真源** | 指纹 / `config.environment` / `config.workingDir` / `x-project-slug` / lifecycle 的 `os` 共用同一份 `DEVICE_PROFILE`（`win32` / `x64`）—— 既不会自相矛盾（"指纹说 win32、环境说 linux"），也不把宿主真实平台、Node 版本、cwd 交给上游 |
 | **思考强度** | `reasoning_effort` 透传 (low/medium/high/max) |
 | **API Key 格式验证** | 对 `Authorization: Bearer` 或 `x-api-key` 用正则 `user_[a-zA-Z0-9_-]+` 提取，自动清理多余路径/前缀，`sk-xxx` 等非 `user_` 格式拒 |
-| **流式超时保护** | 流式 30s、非流式 90s → 429 + SDK 自动重试 |
+| **流式超时保护** | 流式 180s、非流式 90s → 429 + SDK 自动重试（流式 30s 会误杀长推理，见下）|
 | **连续超时阈值** | **同一会话**连续 3 次超时才提示压缩上下文；不同会话各自计数（一个会话卡住不会让另一个会话被误劝去压缩），无会话标识的请求共用一个全局槽位 |
 | **零输出防护** | outputTokens=0 且无任何 output item：非流式 → 429 `rate_limit_error`（SDK 自动重试，反异常计费）；流式因 `response.created` 已先行发出（#54），按 200 + `response.failed`（upstream_error）如实上报 —— 都不会把空响应包装成成功（[#56](https://github.com/MAXeaglet/commandcode-proxy/issues/56)） |
 | **上游中止** | 客户端断连 + 全部错误路径 `AbortController` 打断 CC |
@@ -1315,13 +1315,42 @@ CC_MAX_INFLIGHT=32 npm start    # 最多同时处理 32 个请求
 
 > ⚠️ 开启本项**不等于**内存安全：32 × 550MB 仍远超小机器容量。要拿到硬性上界，需**同时**下调 `CC_MAX_BODY_MB`。
 
+## 访问日志（每个请求的终态）
+
+每个 `/v1/*` 请求结束时都会写一行：
+
+```json
+{"method":"POST","path":"/v1/responses","status":200,"durationMs":33996,
+ "streaming":true,"model":"deepseek/deepseek-v4.1-flash",
+ "outcome":"stream_idle_timeout","bytesOut":1603}
+```
+
+**为什么 `status` 不够用**：流式请求的响应头在 200 时就发出去了，之后无论是正常收尾、
+被空闲看门狗掐断，还是上游报错，状态码都还是 200。只看 status 的话，
+「200 + 错误事件 + 零输出」和「200 + 完整回答」在日志里毫无区别 ——
+线上看到客户端报错，服务端却查不到任何证据。
+
+`outcome` 取值：
+
+| outcome | 含义 |
+|---|---|
+| `ok` | 正常写完 |
+| `stream_idle_timeout` | 上游静默超过空闲预算（看 `lastCcEvent` 判断卡在哪个阶段） |
+| `stream_incomplete` | 上游流没给 finish 事件就结束了 |
+| `zero_output` | 上游正常结束但零输出 |
+| `upstream_error` | 上游返回 HTTP 错误（状态码真实） |
+| `client_disconnected` | 客户端自己断开 |
+| `socket_closed` | 既没正常写完也没标终态（连接被掐） |
+
+`/health` 与后台接口不记这行，避免探活把日志刷满。
+
 ## 上游空闲超时
 
 两个上游读空闲看门狗，超时后返回 `429`（带 `retry_after`）让 SDK 自动重试：
 
 | 环境变量 | 默认 | 作用于 |
 |---|---|---|
-| `CC_STREAM_IDLE_MS` | `30000` | 流式请求 |
+| `CC_STREAM_IDLE_MS` | `180000` | 流式请求 |
 | `CC_NONSTREAM_IDLE_MS` | `90000` | 非流式请求 |
 
 **语义**：只计「`reader.read()` 的等待时间」，每收到一个 chunk 就重置 —— **不是整个请求的总时长**。
@@ -1329,10 +1358,15 @@ CC_MAX_INFLIGHT=32 npm start    # 最多同时处理 32 个请求
 
 **默认值与官方 CLI 不一致，这是已知取舍**（[#19](https://github.com/MAXeaglet/commandcode-proxy/issues/19)）：
 官方 CLI 对上游**没有任何** idle timeout —— 反编译 `command-code@1.50.0` 可见所有 `createApiClient({ baseUrl })` 调用点都未传 `timeout`，实测 700+ 秒的停顿可正常完成。
-本代理保留 30s 是为了兜住真正死掉的连接；代价是**推理模型的长思考停顿可能被误杀**。
+本代理保留一个上界是为了兜住真正死掉的连接；代价是**推理模型的长思考停顿可能被误杀**。
 
-若遇到「`429 Response timeout`」「`zero output tokens`」且日志里 `elapsedMs ≈ 30000`、`bytesReceived = 0`，
-说明是看门狗误杀了 prefill / 首 token 阶段的正常停顿 —— 调大即可：
+默认值曾取 30s，实测在 40 万 token 输入下被证伪：`reasoning-delta` 之后上游会静默
+30~70 秒（模型在思考，链路是好的），30s 一到代理就掐流，客户端拿到「200 + error 事件」。
+日志里表现为 `Stream idle timeout` 且 `lastCcEvent=reasoning-delta`——
+这正是 2026-11 那次「`/v1/responses` 全部失败」的根因，现已把默认值提到 180s。
+
+若仍遇到「`429 Response timeout`」「`zero output tokens`」，且访问日志里
+`outcome=stream_idle_timeout`、`bytesOut` 很小，说明看门狗仍然偏紧 —— 继续调大：
 
 ```bash
 CC_STREAM_IDLE_MS=300000 npm start      # 5 分钟
@@ -1465,7 +1499,7 @@ location /v1/ {
     proxy_http_version 1.1;
     proxy_set_header Connection "";
     proxy_buffering off;
-    proxy_read_timeout 300s;   # 需大于 30s 的流空闲超时
+    proxy_read_timeout 300s;   # 需大于流空闲超时（默认 180s）
 }
 ```
 

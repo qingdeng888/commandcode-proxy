@@ -282,9 +282,18 @@ const MAX_BODY_SIZE = (() => {
 // 官方 CLI 对上游没有任何 idle timeout（反编译 command-code@1.50.0 已验证，
 // createApiClient 调用点均未传 timeout），合法的长思考停顿可达数百秒，
 // 遇到推理模型被 30s 误杀 / 触发 429 重试放大时，调大这两个值即可。
+// 流式空闲看门狗：多久没有**上游新数据**就判定卡死。
+//
+// 默认值从 30s 提到 180s。30s 对推理模型是误杀：实测 deepseek-v4.1-flash 在
+// 40 万 token 输入下，`reasoning-delta` 之后会出现 30~70s 的上游静默（模型在思考，
+// 不是链路断了），30s 一到代理就掐流，客户端拿到的是「200 + error 事件」。
+// 这类失败在日志里表现为 Stream idle timeout 且 lastCcEvent=reasoning-delta。
+//
+// 放宽是安全的：下游不受影响 —— 三条协议的流式路径都有 15s SSE 心跳/注释行，
+// 客户端不会看到空洞；这里只决定「等上游多久算它真死了」。
 const STREAM_IDLE_TIMEOUT_MS = (() => {
   const ms = Number.parseInt(process.env.CC_STREAM_IDLE_MS ?? '', 10);
-  return Number.isFinite(ms) && ms > 0 ? ms : 30000;   // 默认 30s — 流式无新数据中断
+  return Number.isFinite(ms) && ms > 0 ? ms : 180000;   // 默认 180s — 给长推理留足静默预算
 })();
 const NONSTREAM_IDLE_TIMEOUT_MS = (() => {
   const ms = Number.parseInt(process.env.CC_NONSTREAM_IDLE_MS ?? '', 10);
@@ -381,7 +390,10 @@ function clearTimeouts(sessionKey) {
 }
 
 /** 超时提示：同一会话连续超时才劝压缩上下文。 */
-function timeoutMessage(sessionKey) {
+function timeoutMessage(sessionKey, res) {
+  // 顺手在访问日志上打终态标记：这个函数的调用点**按构造**就是空闲超时分支，
+  // 而那条分支的 HTTP 状态码不可信（流式时响应头早已是 200）。
+  setAccess(res, 'outcome', 'stream_idle_timeout');
   return noteTimeout(sessionKey) >= TIMEOUT_REDUCE_CONTEXT_THRESHOLD
     ? 'Response timeout - try reducing context length (summarize earlier messages)'
     : 'Response timeout - request timed out';
@@ -1880,6 +1892,59 @@ function createIdleWatchdog(timeoutMs) {
   };
 }
 
+/**
+ * 访问日志用的请求上下文。在请求入口建立，处理器随时补充 model / streaming / 终态。
+ *
+ * 为什么需要它：流式请求的 HTTP 状态码会**撒谎** —— 响应头在 200 时就发出去了，
+ * 之后无论是正常收尾还是被空闲看门狗掐断，状态码都还是 200。只记 status 的话，
+ * 「200 + 错误事件 + 零输出」与「200 + 完整回答」在日志里毫无区别，
+ * 于是线上看到的现象（客户端报错）在服务端查不到任何证据。
+ */
+function initAccess(req, res, pathname) {
+  const acc = {
+    started: Date.now(), method: req.method, path: pathname,
+    model: null, streaming: null, outcome: null, bytesOut: 0, logged: false,
+  };
+  res.__ccp = acc;
+  // 统计出网字节：「发了多少就断了」是判断故障究竟在代理、上游还是下游的关键线索。
+  const write = res.write.bind(res);
+  const end = res.end.bind(res);
+  const count = (chunk) => {
+    if (typeof chunk === 'string') acc.bytesOut += Buffer.byteLength(chunk);
+    else if (chunk && typeof chunk.length === 'number') acc.bytesOut += chunk.length;
+  };
+  res.write = function (chunk, ...rest) { count(chunk); return write(chunk, ...rest); };
+  res.end = function (chunk, ...rest) { count(chunk); return end(chunk, ...rest); };
+
+  const emit = () => {
+    if (acc.logged) return;
+    acc.logged = true;
+    // 只记数据面：/health 与后台的静态资源会把日志刷满，而它们与「客户端拿到什么」无关
+    if (!acc.path.startsWith('/v1/')) return;
+    // 没有显式终态时：正常写完算 ok，连接被掐断算 socket_closed。
+    // 显式终态由处理器在「流式失败」的分支里标注 —— 那些分支的状态码不可信。
+    const outcome = acc.outcome || (res.writableEnded ? 'ok' : 'socket_closed');
+    log('info', 'HTTP request', {
+      method: acc.method,
+      path: acc.path,
+      status: res.statusCode,
+      durationMs: Date.now() - acc.started,
+      streaming: acc.streaming === null ? undefined : acc.streaming,
+      model: acc.model || undefined,
+      outcome,
+      bytesOut: acc.bytesOut,
+    });
+  };
+  res.once('finish', emit);
+  res.once('close', emit);
+}
+
+/** 给当前请求补一个诊断字段（访问日志用）。res 上没有上下文时是空操作。 */
+function setAccess(res, key, value) {
+  const acc = res && res.__ccp;
+  if (acc && acc.path.startsWith('/v1/')) acc[key] = value;
+}
+
 function sendJSON(res, status, data) {
   const headers = { 'Content-Type': 'application/json' };
   if (data && data.retry_after !== undefined) {
@@ -2666,6 +2731,8 @@ async function handleChatCompletions(req, res) {
   const trackUsage = attachUsageRecording(res, apiKey);
   const stream = openaiReq.stream === true;
   const model = openaiReq.model || fallbackModel('deepseek/deepseek-v4-flash', '/chat/completions');
+  setAccess(res, 'streaming', stream);
+  setAccess(res, 'model', model);
   // 明确被禁用的模型直接拒掉：只在 /v1/models 里隐藏它是不够的 ——
   // 客户端缓存了模型名照样能调，禁用就成了摆设
   const disabledErr = disabledModelError(openaiReq.model);
@@ -2732,6 +2799,7 @@ async function handleChatCompletions(req, res) {
   res.on('close', () => {
     if (res.writableEnded) return; // Normal completion, not a disconnect
     aborted = true;
+    setAccess(res, 'outcome', 'client_disconnected');
     const reason = lastCcEvent?.startsWith('tool-input') ? 'tool-input-silent-timeout'
       : lastCcEvent?.includes('delta') ? 'streaming-active-disconnect'
       : 'client-hangup';
@@ -2805,6 +2873,7 @@ async function handleChatCompletions(req, res) {
     if (!ccResponse.ok) {
       const errorText = await ccResponse.text().catch(() => '');
       const mapped = mapCcError(ccResponse.status, errorText);
+      setAccess(res, 'outcome', 'upstream_error');
       log('error', 'CC API error', { status: ccResponse.status, code: mapped.code, body: summarizeUpstreamError(errorText) });
       sendJSON(res, mapped.status, mapped.body);
       return;
@@ -2894,7 +2963,8 @@ async function handleChatCompletions(req, res) {
               await rewindAttempt('Upstream stream ended incomplete before first byte - retrying', { reason: detail });
               continue attemptLoop;
             }
-            log('warn', 'Upstream stream incomplete', { path: '/v1/chat/completions', reason: detail });
+            setAccess(res, 'outcome', 'stream_incomplete');
+        log('warn', 'Upstream stream incomplete', { path: '/v1/chat/completions', reason: detail });
             const err = incompleteUpstreamError(detail);
             try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
             if (!started) { sendJSON(res, err.status, err.body); return; }
@@ -2904,7 +2974,8 @@ async function handleChatCompletions(req, res) {
             logUsage();
             try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
             if (!started) {
-              sendJSON(res, 429, { error: { message: 'Empty response from upstream (zero output tokens)', type: 'rate_limit_error' }, retry_after: 10 });
+              setAccess(res, 'outcome', 'zero_output');
+        sendJSON(res, 429, { error: { message: 'Empty response from upstream (zero output tokens)', type: 'rate_limit_error' }, retry_after: 10 });
               return;
             }
             try { res.write(`data: ${JSON.stringify({ error: { message: 'Empty response from upstream (zero output tokens)', type: 'rate_limit_error' }, retry_after: 10 })}\n\n`); } catch {}
@@ -2944,7 +3015,7 @@ async function handleChatCompletions(req, res) {
           });
           try { reader.cancel().catch(() => {}); } catch {}
           try { abortController.abort(); } catch {} // 打断 CC 上游，避免浪费 token
-          const timeoutMsg = timeoutMessage(sessionKey);
+          const timeoutMsg = timeoutMessage(sessionKey, res);
           if (!started) {
             sendJSON(res, 429, { error: { message: timeoutMsg, type: 'rate_limit_error', input_tokens: 0 }, retry_after: 5 });
             return;
@@ -3113,6 +3184,7 @@ async function handleChatCompletions(req, res) {
           await rewindAttempt('Upstream stream ended incomplete before first byte - retrying', { reason: incomplete });
           continue attemptLoop;
         }
+        setAccess(res, 'outcome', 'stream_incomplete');
         log('warn', 'Upstream stream incomplete', { path: '/v1/chat/completions', reason: incomplete });
         const err = incompleteUpstreamError(incomplete);
         try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
@@ -3123,6 +3195,7 @@ async function handleChatCompletions(req, res) {
       // 输出 token 为 0 时记为错误，避免下游异常计费
       if ((usage?.outputTokens ?? 0) === 0) {
         logNonStreamUsage();
+        setAccess(res, 'outcome', 'zero_output');
         try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
         sendJSON(res, 429, { error: { message: 'Empty response from upstream (zero output tokens)', type: 'rate_limit_error' }, retry_after: 10 });
         return;
@@ -3188,7 +3261,7 @@ async function handleChatCompletions(req, res) {
       });
       try { reader?.cancel().catch(() => {}); } catch {}
       try { abortController.abort(); } catch {} // 打断 CC 上游
-      const timeoutMsg = timeoutMessage(sessionKey);
+      const timeoutMsg = timeoutMessage(sessionKey, res);
       res.setHeader('Retry-After', '5');
       sendJSON(res, 429, { error: { message: timeoutMsg, type: 'rate_limit_error', input_tokens: 0 }, retry_after: 5 });
       return; // 超时已按语义回给下游（由下游决定是否重试），本代理不重试
@@ -3820,6 +3893,7 @@ async function* createAnthropicSseTranslator(response, model, messageId, ctx) {
       // 对齐 CLI：这一族一律按可重试错误处理。
       const incomplete = incompleteUpstreamDetail(sawFinish, finishNorm);
       if (incomplete) {
+        setAccess(res, 'outcome', 'stream_incomplete');
         log('warn', 'Upstream stream incomplete', { path: '/v1/messages', reason: incomplete });
         yield `event: error\ndata: ${JSON.stringify({ type: 'error', error: incompleteUpstreamError(incomplete).body.error })}\n\n`;
       // 输出 token 为 0 时记为错误，避免下游异常计费
@@ -3889,6 +3963,8 @@ async function handleMessages(req, res) {
   const trackUsage = attachUsageRecording(res, apiKey);
   const stream = anthropicReq.stream === true;
   const model = anthropicReq.model || fallbackModel('claude-sonnet-4-6', '/messages');
+  setAccess(res, 'streaming', stream);
+  setAccess(res, 'model', model);
   const disabledErr = disabledModelError(anthropicReq.model);
   if (disabledErr) {
     sendAnthropicError(res, 400, 'invalid_request_error', disabledErr);
@@ -3934,6 +4010,7 @@ async function handleMessages(req, res) {
     if (!ccResponse.ok) {
       const errorText = await ccResponse.text().catch(() => '');
       const mapped = mapCcError(ccResponse.status, errorText);
+      setAccess(res, 'outcome', 'upstream_error');
       log('error', 'CC API error (Anthropic)', { status: ccResponse.status, code: mapped.code, body: summarizeUpstreamError(errorText) });
       sendAnthropicError(res, mapped.status, mapped.body.error.type, mapped.body.error.message);
       return;
@@ -3943,6 +4020,7 @@ async function handleMessages(req, res) {
     res.on('close', () => {
       if (res.writableEnded) return; // Normal completion, not a disconnect
       aborted = true;
+      setAccess(res, 'outcome', 'client_disconnected');
       if (!abortController.signal.aborted) {
         // 断连前抢发 usage=0 终止事件，避免下游自行估算 token
         try {
@@ -4147,7 +4225,8 @@ async function handleMessages(req, res) {
           } else if (ctx.outputTokens === 0) {
             try { abortController.abort(); } catch {}
             if (!started) {
-              sendAnthropicError(res, 429, 'rate_limit_error', 'Empty response from upstream (zero output tokens)', 10);
+              setAccess(res, 'outcome', 'zero_output');
+        sendAnthropicError(res, 429, 'rate_limit_error', 'Empty response from upstream (zero output tokens)', 10);
               return;
             }
             await flushBuf();
@@ -4174,12 +4253,12 @@ async function handleMessages(req, res) {
           });
           try { abortController.abort(); } catch {} // 打断 CC 上游
           if (!started) {
-            const timeoutMsg = timeoutMessage(sessionKey);
+            const timeoutMsg = timeoutMessage(sessionKey, res);
             sendAnthropicError(res, 429, 'rate_limit_error', timeoutMsg);
             return;
           }
           if (!res.writableEnded) {
-            const timeoutMsg = timeoutMessage(sessionKey);
+            const timeoutMsg = timeoutMessage(sessionKey, res);
             // end() 而不是 destroy()：理由见 handleChatCompletions 流式超时分支
             try { res.end(`event: error\ndata: ${JSON.stringify({ type: 'error', error: { type: 'rate_limit_error', message: timeoutMsg }, retry_after: 5 })}\n\n`); } catch {}
           }
@@ -4300,7 +4379,8 @@ async function handleMessages(req, res) {
       {
         const incomplete = incompleteUpstreamDetail(sawFinish, finishReason);
         if (incomplete) {
-          log('warn', 'Upstream stream incomplete', { path: '/v1/messages', reason: incomplete });
+          setAccess(res, 'outcome', 'stream_incomplete');
+        log('warn', 'Upstream stream incomplete', { path: '/v1/messages', reason: incomplete });
           const err = incompleteUpstreamError(incomplete);
           try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
           sendAnthropicError(res, err.status, err.body.error.type, err.body.error.message, err.retry_after);
@@ -4312,6 +4392,7 @@ async function handleMessages(req, res) {
       // 会把有完整文本的响应误杀成 429
       if (!fullText && !thinkingText && !toolCalls) {
         try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
+        setAccess(res, 'outcome', 'zero_output');
         sendAnthropicError(res, 429, 'rate_limit_error', 'Empty response from upstream (zero output tokens)', 10);
         return;
       }
@@ -4341,7 +4422,7 @@ async function handleMessages(req, res) {
       });
       try { reader?.cancel().catch(() => {}); } catch {}
       try { abortController.abort(); } catch {} // 打断 CC 上游
-      const timeoutMsg = timeoutMessage(sessionKey);
+      const timeoutMsg = timeoutMessage(sessionKey, res);
       res.setHeader('Retry-After', '5');
       sendAnthropicError(res, 429, 'rate_limit_error', timeoutMsg);
     } else {
@@ -5090,6 +5171,7 @@ function createResponsesSseTranslator(model, responseId, created) {
       // 对齐 CLI：按可重试的 upstream_error 处理。
       const incomplete = incompleteUpstreamDetail(sawFinish, finishReason);
       if (incomplete) {
+        setAccess(res, 'outcome', 'stream_incomplete');
         log('warn', 'Upstream stream incomplete', { path: '/v1/responses', reason: incomplete });
         out.push(sse('response.failed', {
           response: Object.assign(baseResponse('failed'), {
@@ -5169,6 +5251,8 @@ async function handleResponses(req, res) {
   const trackUsage = attachUsageRecording(res, apiKey);
   const stream = chatReq.stream === true;
   const model = chatReq.model || fallbackModel('deepseek/deepseek-v4-flash', '/chat/completions');
+  setAccess(res, 'streaming', stream);
+  setAccess(res, 'model', model);
   const disabledErr = disabledModelError(chatReq.model);
   if (disabledErr) {
     sendResponsesError(res, 400, 'invalid_request_error', disabledErr);
@@ -5207,6 +5291,7 @@ async function handleResponses(req, res) {
   res.on('close', () => {
     if (res.writableEnded) return;
     aborted = true;
+    setAccess(res, 'outcome', 'client_disconnected');
     log('warn', 'Client disconnected', {
       path: '/v1/responses', model, responseId, elapsedMs: Date.now() - startTime,
       bytesSent: bytesReceived, lastCcEvent: lastCcEvent || '(none)',
@@ -5221,6 +5306,7 @@ async function handleResponses(req, res) {
     if (!ccResponse.ok) {
       const errorText = await ccResponse.text().catch(() => '');
       const mapped = mapCcError(ccResponse.status, errorText);
+      setAccess(res, 'outcome', 'upstream_error');
       log('error', 'CC API error', { status: ccResponse.status, path: '/v1/responses', code: mapped.code, body: summarizeUpstreamError(errorText) });
       sendResponsesError(res, mapped.status, mapped.body.error.type, mapped.body.error.message, mapped.body.retry_after);
       return;
@@ -5304,6 +5390,7 @@ async function handleResponses(req, res) {
           } else if (translator.outputTokens === 0 && !translator.hasOutput) {
             try { if (!abortController.signal.aborted) abortController.abort(); } catch (e2) {}
             if (!started) {
+              setAccess(res, 'outcome', 'zero_output');
               sendResponsesError(res, 429, 'rate_limit_error',
                 'Empty response from upstream (zero output tokens)', 10);
               return;
@@ -5332,7 +5419,7 @@ async function handleResponses(req, res) {
             path: '/v1/responses', model, streaming: true, timeoutMs: STREAM_IDLE_TIMEOUT_MS,
             elapsedMs: Date.now() - startTime, bytesReceived, lastCcEvent: lastCcEvent || '(none)',
           });
-          const timeoutMsg = timeoutMessage(sessionKey);
+          const timeoutMsg = timeoutMessage(sessionKey, res);
           if (!started) { sendResponsesError(res, 429, 'rate_limit_error', timeoutMsg, 5); return; }
           if (!res.writableEnded) {
             // end() 而不是 destroy()：理由见 handleChatCompletions 流式超时分支
@@ -5452,7 +5539,8 @@ async function handleResponses(req, res) {
       {
         const incomplete = incompleteUpstreamDetail(sawFinish, finishReason);
         if (incomplete) {
-          log('warn', 'Upstream stream incomplete', { path: '/v1/responses', reason: incomplete });
+          setAccess(res, 'outcome', 'stream_incomplete');
+        log('warn', 'Upstream stream incomplete', { path: '/v1/responses', reason: incomplete });
           const err = incompleteUpstreamError(incomplete);
           try { if (!abortController.signal.aborted) abortController.abort(); } catch {}
           sendResponsesError(res, err.status, err.body.error.type, err.body.error.message, err.retry_after);
@@ -5462,6 +5550,7 @@ async function handleResponses(req, res) {
 
       if (!fullText && !thinkingText && !toolCalls.length) {
         try { if (!abortController.signal.aborted) abortController.abort(); } catch (e2) {}
+        setAccess(res, 'outcome', 'zero_output');
         sendResponsesError(res, 429, 'rate_limit_error',
           'Empty response from upstream (zero output tokens)', 10);
         return;
@@ -5551,6 +5640,9 @@ const server = http.createServer(async (req, res) => {
 
   const host = req.headers.host || 'localhost';
   const url = new URL(req.url, `http://${host}`);
+
+  // 访问日志上下文：越早建立越好，否则早退的分支（鉴权失败、400）就没有记录。
+  initAccess(req, res, url.pathname);
 
   // 后台请求先分流：它既不该占用数据面的在途配额，也不该受 MAX_INFLIGHT 影响。
   // SSE 日志流是长连接，若按数据面计数会永久占住一个槽位。

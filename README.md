@@ -255,7 +255,7 @@ Every line in `.env.example` is commented; the common ones:
 | `CC_EMPTY_SYSTEM_PLACEHOLDER` | `true` | Space placeholder for a missing system prompt; `false` disables → `emptySystemPlaceholder` |
 | `CC_MAX_BODY_MB` | `100` | Max request body size in MB; oversized requests get `413` |
 | `CC_MAX_TOOL_IMAGE_MB` | `6` | Total per-request budget for tool screenshots (base64); older ones become a placeholder; `0` disables. See [Tool screenshot budget](#tool-screenshot-budget) |
-| `CC_STREAM_IDLE_MS` | `30000` | Streaming upstream read idle timeout; see [Upstream idle timeouts](#upstream-idle-timeouts) |
+| `CC_STREAM_IDLE_MS` | `180000` | Streaming upstream read idle timeout; see [Upstream idle timeouts](#upstream-idle-timeouts) |
 | `CC_NONSTREAM_IDLE_MS` | `90000` | Non-streaming upstream read idle timeout |
 | `CC_UPSTREAM_RETRY_MAX` | `2` | Retries for upstream disconnects **before any byte is written downstream**; `0` disables; see [Upstream transient retry](#upstream-transient-retry) |
 | `CC_UPSTREAM_RETRY_BASE_MS` | `400` | Backoff base in ms; the actual delay is base × attempt number |
@@ -941,7 +941,7 @@ Produced by the proxy itself:
 | `401` | API key missing / malformed (must start with `user_`; sent via `Authorization: Bearer` or `x-api-key`) |
 | `404` | Unknown path |
 | `413` | Body exceeds `CC_MAX_BODY_MB` (connection kept alive and drained, not reset) |
-| `429` | Zero output tokens (non-streaming only; streaming reports 200 + `response.failed`, see "Zero-Output Guard"), stream idle timeout (30s streaming / 90s non-streaming), or an upstream rate-limit mapping — all carry `Retry-After` so SDKs back off; after 3 consecutive timeouts **for the same session** a "reduce context" hint is returned |
+| `429` | Zero output tokens (non-streaming only; streaming reports 200 + `response.failed`, see "Zero-Output Guard"), stream idle timeout (180s streaming / 90s non-streaming), or an upstream rate-limit mapping — all carry `Retry-After` so SDKs back off; after 3 consecutive timeouts **for the same session** a "reduce context" hint is returned |
 | `502` | CC upstream error (connection-level failures such as `fetch failed` also land here) |
 | `503` | `CC_MAX_INFLIGHT` is set and the in-flight cap is exceeded (`type: server_busy`) |
 
@@ -1274,13 +1274,33 @@ Over the limit it returns `503` + `Retry-After: 5` + `type: server_busy` — a s
 
 > ⚠️ Enabling this is **not** the same as being memory-safe: 32 × 550 MB still exceeds a small box. For a hard bound, lower `CC_MAX_BODY_MB` **as well**.
 
+## Access log (per-request outcome)
+
+Every `/v1/*` request writes one line when it finishes:
+
+```json
+{"method":"POST","path":"/v1/responses","status":200,"durationMs":33996,
+ "streaming":true,"model":"deepseek/deepseek-v4.1-flash",
+ "outcome":"stream_idle_timeout","bytesOut":1603}
+```
+
+**Why `status` alone is not enough**: streamed responses send their 200 headers up front, so a
+normal finish, an idle-watchdog kill and an upstream error all report 200. Without a separate
+outcome, "200 + error event + zero output" and "200 + full answer" look identical — the client
+reports a failure while the server log shows nothing wrong.
+
+`outcome` values: `ok`, `stream_idle_timeout`, `stream_incomplete`, `zero_output`,
+`upstream_error`, `client_disconnected`, `socket_closed`.
+
+`/health` and the admin plane are excluded so probes do not flood the log.
+
 ## Upstream Idle Timeouts
 
 Two upstream read idle watchdogs; on expiry the proxy returns `429` (with `retry_after`) so the SDK retries automatically:
 
 | Env var | Default | Applies to |
 |---|---|---|
-| `CC_STREAM_IDLE_MS` | `30000` | Streaming requests |
+| `CC_STREAM_IDLE_MS` | `180000` | Streaming requests |
 | `CC_NONSTREAM_IDLE_MS` | `90000` | Non-streaming requests |
 
 **Semantics**: they measure only the time spent waiting inside `reader.read()`, reset on every received chunk — **not the total request duration**. As long as upstream keeps emitting, the watchdog never fires, even for a request that has been running for tens of minutes.
