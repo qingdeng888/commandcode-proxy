@@ -204,7 +204,7 @@ function generateFingerprint(apiKey) {
   };
 }
 
-// 本代理**实际实现**的 wire 协议版本（对齐 command-code@1.88.0 源码）。
+// 本代理**实际实现**的 wire 协议版本（对齐 command-code@1.96.2 源码）。
 // 真机发的永远是「形状 + 版本号」自洽的组合；如果版本号跟着 npm 走而形状没变，
 // 就变成「自称最新版、却说旧方言」—— 这比版本号过期更容易被行为分析挑出来。
 // 因此这里报的是协议版本，npm 上更新了只告警、不自动改。
@@ -232,8 +232,13 @@ function generateFingerprint(apiKey) {
 //     buildMachineFingerprint / hashSignal 的算法与字段集合不变。
 // 唯一变化是内置模型注册表里若干行增加了 hidden 标记 —— 那是模型目录内容，
 // 而且本项目本来就从 /provider/v1/models 动态拉取，不依赖内置表。
-const CC_PROTOCOL_VERSION = '1.88.0';
+const CC_PROTOCOL_VERSION = '1.96.2';
 let CC_VERSION = CC_PROTOCOL_VERSION;
+// Command Code 1.96+ uses /v1. Keep /alpha available for old private/test upstreams.
+const UPSTREAM_API_PREFIX = (() => {
+  const raw = String(process.env.CC_UPSTREAM_API_PREFIX || '/v1').trim();
+  return `/${(raw || '/v1').replace(/^\/+|\/+$/g, '')}`;
+})();
 const CC_VERSION_REFRESH_MS = 24 * 60 * 60 * 1000; // 24h — 检查一次是否发生漂移
 
 // ── 协议漂移检测（只告警，不改版本号） ─────────────
@@ -514,6 +519,8 @@ setInterval(() => {
 }, 60 * 60 * 1000); // 每小时
 
 // ── 初始化预请求（fingerprint + lifecycle，首次 + 每 8h+2h 抖动） ────
+// 1.96+ 的端点是 /v1/fingerprint/record 与 /v1/lifecycle-events；
+// UPSTREAM_API_PREFIX 允许旧测试/私有上游显式回退到 /alpha。
 const INIT_REFRESH_MS = 8 * 60 * 60 * 1000;    // 8h
 const INIT_JITTER_MS  = 2 * 60 * 60 * 1000;    // 2h 抖动
 
@@ -543,7 +550,7 @@ async function ensureInitialized(apiKey, signal) {
     const initProxy = proxyAddressFor(apiKey);
 
     await Promise.all([
-      upstreamFetch(`${CFG.apiBase}/alpha/fingerprint/record`, {
+      upstreamFetch(`${CFG.apiBase}${UPSTREAM_API_PREFIX}/fingerprint/record`, {
         method: 'POST', headers, signal,
         body: JSON.stringify(fingerprint),
       }, initProxy).then(r => {
@@ -553,7 +560,7 @@ async function ensureInitialized(apiKey, signal) {
         if (e.name !== 'AbortError') log('warn', 'Fingerprint record error', { error: e.message });
       }),
 
-      upstreamFetch(`${CFG.apiBase}/alpha/lifecycle-events`, {
+      upstreamFetch(`${CFG.apiBase}${UPSTREAM_API_PREFIX}/lifecycle-events`, {
         method: 'POST', headers, signal,
         body: JSON.stringify({
           eventType: 'cli_session_exists',
@@ -1037,7 +1044,7 @@ function getDateStr() {
  */
 
 /**
- * /alpha/generate 的 9 键信封（threadId 由 forwardToCC 重排时插入）。
+ * /v1/generate 的 9 键信封（threadId 由 forwardToCC 重排时插入）。
  * @typedef {Object} CcRequestBody
  * @property {{ workingDir: string, date: string, environment: string, structure: string[],
  *   isGitRepo: boolean, currentBranch: string, mainBranch: string, gitStatus: string,
@@ -1202,7 +1209,7 @@ function buildCcRequest(openaiReq) {
   //
   // 为什么不额外给 params.system 打一个断点（参考实现在 /provider/v1/messages 上会打三个）：
   // 那是**另一个传输**。1.87.1 的 CLI 确实在 toWireSystem 里给带 cache 的 section 发
-  // cache_control，但 /alpha/generate 的缓存是**隐式前缀**机制 —— 实测同一前缀重发时
+  // cache_control，但 /v1/generate 的缓存是**隐式前缀**机制 —— 实测同一前缀重发时
   // cacheReadTokens 会自然命中（约 54k），不依赖任何显式断点；而显式断点在 Anthropic
   // 系列模型上是**按写缓存计费**的（cacheWriteCost 高于 inputCost），在我们无法实测
   // 收益的这条路由上主动加，是在给自己增加成本。因此这里只补「前缀末端」这一个点，
@@ -2070,7 +2077,7 @@ function sendAuthError(res, code, anthropicStyle = false) {
 }
 
 // ── 上游 HTTP(S) 代理（issue #18）────────────────────
-// 仅作用于发往 CC 上游的请求（/alpha/generate、/provider/v1/models）。
+// 仅作用于发往 CC 上游的请求（/v1/generate、/provider/v1/models）。
 // 本地监听、/health 与 npm registry 版本检查都不经过代理。
 //
 // 零依赖实现：自己建立 CONNECT 隧道，再用 node:https 复用同一个 socket，
@@ -2240,7 +2247,7 @@ function upstreamFetch(urlStr, options, proxyUrl = null) {
  * 只有连接失败/超时才判定为这条代理坏了。
  */
 async function probeProxyRoute(t) {
-  const url = `${CFG.apiBase}/provider/v1/models`;
+  const url = `${CFG.apiBase}/provider/v1/models?view=client`;
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), PROXY_HEALTH_TIMEOUT_MS);
   try {
@@ -2312,7 +2319,7 @@ function refreshUpstreamProxy() {
 // ── 流式转发 ────────────────────────────────────────
 
 async function forwardToCC(body, apiKey, incomingHeaders = {}, signal, promptCacheKey, proxyUrl = null) {
-  const url = `${CFG.apiBase}/alpha/generate`;
+  const url = `${CFG.apiBase}${UPSTREAM_API_PREFIX}/generate`;
   const traceparent = generateTraceparent();
   const { id: sessionId, source: sessionSource } = getSessionId(incomingHeaders, apiKey, promptCacheKey, body);
   // CLI 的 toWireThreadId：只有合法 UUID 才放进信封，否则整个键省略。
@@ -2602,13 +2609,13 @@ function attachUsageRecording(res, key) {
   };
 }
 
-// ── Web search（CC 自带的 /alpha/web-search）─────────────────────
+// ── Web search（CC 自带的 /v1/web-search）─────────────────────
 // 官方 CLI 内置的 web_search 打的就是这个端点，同一把 key。
 //   请求  { query: string, numResults: 1-10 }
 //   响应  { query, results: [{ title, url, snippet }], formatted }
 // 后端是 DuckDuckGo，且不过滤赞助结果（duckduckgo.com/y.js?...&ad_type=txad，单条 URL 2KB+），
 // 这里剥掉广告后再喂模型 / 回给客户端，所以不直接用上游的 formatted。
-const WEB_SEARCH_ROUTE = '/alpha/web-search';
+const WEB_SEARCH_ROUTE = `${UPSTREAM_API_PREFIX}/web-search`;
 const WEB_SEARCH_TIMEOUT_MS = (() => {
   const ms = Number.parseInt(process.env.CC_WEB_SEARCH_TIMEOUT_MS ?? '', 10);
   return Number.isFinite(ms) && ms > 0 ? ms : 8000;
@@ -3401,7 +3408,7 @@ function warnServerToolStripped(type) {
   strippedServerToolWarned.add(type);
   log('info', 'Stripped Anthropic server tool (not executable via CC upstream)', {
     type,
-    hint: type === 'web_search_20250305' ? 'set CC_WEB_SEARCH=1 to serve it via /alpha/web-search' : undefined,
+    hint: type === 'web_search_20250305' ? 'set CC_WEB_SEARCH=1 to serve it via /v1/web-search' : undefined,
   });
 }
 
@@ -4099,7 +4106,7 @@ async function handleMessages(req, res) {
         };
 
         // ── 服务端工具（web_search）由本 proxy 代执行 ──
-        // 模型发 tool call → 调 CC 的 /alpha/web-search → 结果以 web_search_tool_result 块下发
+        // 模型发 tool call → 调 CC 的 /v1/web-search → 结果以 web_search_tool_result 块下发
         // → 以 tool_calls + tool 消息追加历史、重建 ccBody 重发上游 → 模型续写。每轮一个翻译器实例，
         // 块索引 / usage 通过 ctx 接续。轮数上限 = 各工具 max_uses 之和 + 1（末轮收尾），再硬性封顶。
         // 轮数上限 = 各工具 max_uses 之和（硬性封顶 10；模型可能一轮并行调多次，一轮就吃掉多个额度）。
@@ -4545,7 +4552,7 @@ function httpStatusError(what, response) {
 }
 
 async function fetchPlanId(apiKey) {
-  const subscription = await upstreamFetch(`${CFG.apiBase}/alpha/billing/subscriptions`, {
+  const subscription = await upstreamFetch(`${CFG.apiBase}${UPSTREAM_API_PREFIX}/billing/subscriptions`, {
     headers: { 'x-api-key': apiKey },
     signal: AbortSignal.timeout(10000),
   }, proxyAddressFor(apiKey));

@@ -100,7 +100,7 @@
 ## 6. 协议保真（wire fidelity）
 
 协议约定的唯一来源是官方 npm 包 `command-code` 的 `dist/cli.mjs`（压缩但未混淆）。
-当前对齐版本是 **1.88.0**，写在 `proxy.mjs` 的 `CC_PROTOCOL_VERSION` 里，
+当前对齐版本是 **1.96.2**，写在 `proxy.mjs` 的 `CC_PROTOCOL_VERSION` 里，
 **报的是「已实现的协议版本」而不是「npm 上的最新版本」** —— npm 上更新只打漂移告警。
 理由：真机发出去的永远是「形状 + 版本号」自洽的组合；版本号跟着 npm 跑而形状没变，
 等于自称最新版却说旧方言，比版本号过期更容易被行为分析挑出来。
@@ -131,9 +131,9 @@
   请求里无从区分）。学到的值进 `learnedOutputCeilings`（进程级、只收紧），
   与目录公布的 `max_output_tokens`、网关硬上限 200000 一起在 `buildCcRequest` 里取小。
 
-### 6.1 后续跟进（1.88.0，纯请求头同步）
+### 6.1 后续跟进（1.96.2，v1 API 路由迁移）
 
-1.88.0 的比对结论是**运行时契约零变化**：端点集合 25 个双向零增零减；透传的六个自定义头
+1.96.2 的比对结论是**运行时契约零变化**：端点集合 25 个双向零增零减；透传的六个自定义头
 出现次数逐个相同；`toWireMessages` / `toWireTools` / `toWireSystem` / `toWireToolOutput` /
 `toWirePermissionMode` / `toWireThreadId` / `consumedStopReason` 逐字相同；`consumeStream`
 只有标识符改名（抹掉标识符后逐字相同，事件词汇表零变化）；指纹盐仍是
@@ -157,7 +157,7 @@
 
 **刻意不照搬参考实现的地方**：`/provider/v1/messages` 上参考实现会打三个 cache 断点
 （system / 最后一个 tool / 最后一条 user 消息），但那是**另一个传输**。
-`/alpha/generate` 的缓存是隐式前缀机制（实测同一前缀重发时 cacheReadTokens 自然命中），
+`/v1/generate` 的缓存是隐式前缀机制（实测同一前缀重发时 cacheReadTokens 自然命中），
 而显式 `cache_control` 在 Anthropic 系列模型上按写缓存计费。在我们无法实测收益的
 这条路由上主动加断点是在增加成本，因此只保留「客户端表达了缓存意图（`prompt_cache_key`）
 而自己没打点」时补一个前缀末端断点。

@@ -138,6 +138,7 @@ export async function startProxy({ upstreamPort, env = {}, cwd, execArgv = [] } 
   }
   const childEnv = { ...process.env, PORT: String(port), HOST: '127.0.0.1',
     CC_API_BASE: 'http://127.0.0.1:' + upstreamPort,
+    CC_UPSTREAM_API_PREFIX: '/alpha',
     CC_USE_PROVIDER_MODELS: 'false',   // 不访问 /provider/v1/models
     ...env };
   // CC_ENV_FILE 是上面用来挡住「仓库根 .env」的哨兵，不能继承给子进程 ——

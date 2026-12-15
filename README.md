@@ -6,7 +6,7 @@ A reverse proxy that converts Command Code API to OpenAI / Anthropic compatible 
 
 Built by analyzing official CLI network traffic to accurately replicate the Command Code API request protocol, including device-fingerprint and lifecycle pre-requests.
 
-**Features**: OpenAI Chat Completions / **Responses API (`/v1/responses`)** + Anthropic Messages API | Streaming & non-streaming | Tool calling (tool_use) | Multimodal image input | Reasoning effort | Dynamic model list | Cache hit metrics | Device fingerprint disguise (per-key, auto-refresh) | `x-api-key` auth (Anthropic SDK) | Client disconnect detection with upstream abort | Zero-output guard (429 non-streaming / response.failed streaming) | Consecutive timeout → 429 auto-retry | Privacy-aware logging | Anthropic server-side web search (`web_search_20250305` → Command Code's own `/alpha/web-search`, opt-in)
+**Features**: OpenAI Chat Completions / **Responses API (`/v1/responses`)** + Anthropic Messages API | Streaming & non-streaming | Tool calling (tool_use) | Multimodal image input | Reasoning effort | Dynamic model list | Cache hit metrics | Device fingerprint disguise (per-key, auto-refresh) | `x-api-key` auth (Anthropic SDK) | Client disconnect detection with upstream abort | Zero-output guard (429 non-streaming / response.failed streaming) | Consecutive timeout → 429 auto-retry | Privacy-aware logging | Anthropic server-side web search (`web_search_20250305` → Command Code's own `/v1/web-search`, opt-in)
 
 **Community**: [Linux.do](https://linux.do) — a friendly Chinese tech community.
 
@@ -177,7 +177,7 @@ commandcode/
 | `fingerprintSalt` | `""` | Salt for the device fingerprint — use it to rotate the whole fleet's identity (one key still always reports one device) |
 | `deviceProjectDir` | `""` | Faked project directory (empty = built-in `C:\Users\dev\projects\app`); changing it gives every account a different device |
 | `emptySystemPlaceholder` | `true` | Send a space placeholder when there is no system prompt, preventing upstream from injecting its ~7.5K-token default ([#17](https://github.com/MAXeaglet/commandcode-proxy/issues/17)) |
-| `webSearch` | `false` | Serve the Anthropic server tool `web_search_20250305` via Command Code's `/alpha/web-search` (see [Web search](#web-search-anthropic-server-tool)) |
+| `webSearch` | `false` | Serve the Anthropic server tool `web_search_20250305` via Command Code's `/v1/web-search` (see [Web search](#web-search-anthropic-server-tool)) |
 | `proxies` | `[]` | **Outbound proxy pool**: an array of `direct` / `http://user:pass@host:port` / `pool+http://…` (rotating pool) entries — see "Outbound proxy pool" below |
 | `proxyFile` | `""` | One entry per line, relative to the directory of `config.json` |
 | `upstreamProxy` | `""` | Legacy single-proxy field; still fully supported and joins the pool as a `legacy` entry |
@@ -262,8 +262,8 @@ Every line in `.env.example` is commented; the common ones:
 | `CC_MAX_INFLIGHT` | `0` (unlimited) | In-process request cap; over-limit returns `503`; see [In-flight cap](#in-flight-cap-optional) |
 | `CC_CLIENT_DRAIN_TIMEOUT_MS` | unset (disabled) | Drop the client once downstream backpressure blocks longer than this; see [Stalled clients](#stalled-clients-neither-reading-nor-disconnecting) |
 | `CC_KEEPALIVE_TIMEOUT_MS` | `65000` | Backend keep-alive timeout (`headersTimeout` is set to +1s automatically). **Must be larger than the reverse proxy's keepalive_timeout** — see [keep-alive ordering](#suggested-nginx-front) |
-| `CC_WEB_SEARCH` | off | `1` serves the Anthropic server tool `web_search_20250305` via Command Code's `/alpha/web-search`; see [Web search](#web-search-anthropic-server-tool) → `webSearch` |
-| `CC_WEB_SEARCH_TIMEOUT_MS` | `8000` | Timeout for one `/alpha/web-search` call (ms) |
+| `CC_WEB_SEARCH` | off | `1` serves the Anthropic server tool `web_search_20250305` via Command Code's `/v1/web-search`; see [Web search](#web-search-anthropic-server-tool) → `webSearch` |
+| `CC_WEB_SEARCH_TIMEOUT_MS` | `8000` | Timeout for one `/v1/web-search` call (ms) |
 
 When enabled, the proxy sends `x-cmd-zdr: 1` on Command Code generation requests
 and the fingerprint/lifecycle initialization requests. It does not add the header
@@ -279,7 +279,7 @@ authority for actual retention and provider availability.
 
 Relevant config: `fingerprintSalt` / `CC_FINGERPRINT_SALT`, `deviceProjectDir` / `CC_DEVICE_PROJECT_DIR`.
 
-The device fingerprint reported to `/alpha/fingerprint/record` is **derived deterministically** from the API key (`fpDigest(apiKey, field) = sha256(salt + "\\0" + apiKey + "\\0" + field)`), so one key is always one device:
+The device fingerprint reported to `/v1/fingerprint/record` is **derived deterministically** from the API key (`fpDigest(apiKey, field) = sha256(salt + "\\0" + apiKey + "\\0" + field)`), so one key is always one device:
 
 | Event | Old behaviour (random) | Now (derived) |
 |---|---|---|
@@ -396,7 +396,7 @@ Each upstream key can choose which proxy carries it. Three modes, switchable on 
 
 #### Coverage
 
-- Applies to `/alpha/generate`, `/alpha/fingerprint/record`, `/alpha/lifecycle-events`, `/provider/v1/models` and `/alpha/web-search`.
+- Applies to `/v1/generate`, `/v1/fingerprint/record`, `/v1/lifecycle-events`, `/provider/v1/models` and `/v1/web-search`.
 - Routing a key's fingerprint/lifecycle pre-requests through **the same proxy as its generation** is deliberate: going out direct while generation used a proxy would make one account register from two different IPs — exactly the inconsistency you are trying to avoid.
 - **Does not** touch the local listener, `/health`, or the npm version check.
 - Only `http://` (CONNECT) proxies are supported. Implemented with a plain CONNECT tunnel plus `node:https` reusing the same socket, so there is **no new dependency** and it works on Node 18+.
@@ -878,11 +878,11 @@ Anthropic's API executes. Behind Command Code nothing executes it, so by default
 them as a schema-less function tool the model cannot use.
 
 Set `CC_WEB_SEARCH=1` and the proxy serves `web_search` itself through Command Code's own
-`/alpha/web-search` endpoint — the same one the official CLI's built-in search calls, with the same
+`/v1/web-search` endpoint — the same one the official CLI's built-in search calls, with the same
 API key:
 
 ```text
-model emits web_search{query} → proxy POSTs /alpha/web-search → results are streamed back as
+model emits web_search{query} → proxy POSTs /v1/web-search → results are streamed back as
 server_tool_use + web_search_tool_result blocks → the call/result pair is appended to the history
 and the request is re-sent upstream → the model continues in the same message
 ```
@@ -901,7 +901,7 @@ and the request is re-sent upstream → the model continues in the same message
   `allowed_domains` / `blocked_domains` are applied on hostnames.
 - Streaming only — a non-streaming `/v1/messages` request still has server tools stripped.
   `web_fetch_20250910` is not implemented (Claude Code's Fetch runs client-side and does not need it).
-- Each search costs one `/alpha/web-search` call plus one extra `/alpha/generate` round against your
+- Each search costs one `/v1/web-search` call plus one extra `/v1/generate` round against your
   Command Code quota, and goes through `CC_UPSTREAM_PROXY` when one is configured. Per-search timeout:
   `CC_WEB_SEARCH_TIMEOUT_MS` (default `8000`).
 
@@ -1048,14 +1048,14 @@ The Anthropic SDK authenticates via the `x-api-key` header — supported by the 
 
 ## Anti-Detection
 
-Aligned line-by-line against the official npm package source (`command-code@1.88.0`; `dist/cli.mjs` is minified but **not obfuscated**). Newer npm releases only raise a drift **warning** — the proxy never silently bumps the version it claims:
+Aligned line-by-line against the official npm package source (`command-code@1.96.2`; `dist/cli.mjs` is minified but **not obfuscated**). Newer npm releases only raise a drift **warning** — the proxy never silently bumps the version it claims:
 
 | Mechanism | Implementation |
 |-----------|---------------|
-| **Device Fingerprint** | `POST /alpha/fingerprint/record` before first request per key; signal values (Windows MachineGuid shape, real-shaped MACs, `DESKTOP-xxxxxx` hostname) are **derived deterministically from the API key** and hashed exactly like the CLI, so one key always reports the same device — across restarts, memory reclamation and multiple instances (bulk reset via `CC_FINGERPRINT_SALT`) |
-| **Lifecycle Events** | `POST /alpha/lifecycle-events` (`cli_session_exists`, metadata `{sessionId, cliVersion, mode, os}`) sent in parallel with the fingerprint on key init, using the same `User-Agent: cli` as generate |
+| **Device Fingerprint** | `POST /v1/fingerprint/record` before first request per key; signal values (Windows MachineGuid shape, real-shaped MACs, `DESKTOP-xxxxxx` hostname) are **derived deterministically from the API key** and hashed exactly like the CLI, so one key always reports the same device — across restarts, memory reclamation and multiple instances (bulk reset via `CC_FINGERPRINT_SALT`) |
+| **Lifecycle Events** | `POST /v1/lifecycle-events` (`cli_session_exists`, metadata `{sessionId, cliVersion, mode, os}`) sent in parallel with the fingerprint on key init, using the same `User-Agent: cli` as generate |
 | **Session ID** | Taken from the client header when present (`x-session-id` / `x-claude-code-session-id` / `session_id` / `prompt_cache_key`); otherwise **derived deterministically from the request** — `sha1(apiKey + model + system + user text up to the first non-user message)` formatted as a UUID. |
-| **Version** | `x-command-code-version` reports the **protocol version actually implemented** (currently `1.88.0`); newer npm releases only raise a drift **warning**, never a silent version bump |
+| **Version** | `x-command-code-version` reports the **protocol version actually implemented** (currently `1.96.2`); newer npm releases only raise a drift **warning**, never a silent version bump |
 | **Ordinary-session header set** | The three headers the CLI only sends outside a plain session (present since 1.87.1) — `x-cli-surface` (acp/rpc front doors), `x-oss-primary-provider` (BYOK), `x-cmd-provider-deepseek-internal` (internal accounts) — are never sent. Same for the long-gone `x-co-flag` |
 | **Clean outgoing JSON** | Lone UTF-16 surrogate halves (a truncated emoji, produced by client-side slicing) are stripped at the single `JSON.stringify` call site via a replacer, so all three protocols are covered. Paired surrogates — every real emoji — survive untouched; `JSON.stringify` would otherwise emit `\ud83d` and a strict upstream decoder would 400 |
 | **CLI Envelope** | 9 keys: `config / memory / taste / skills / permissionMode / threadId / mode / promptCache / params` |

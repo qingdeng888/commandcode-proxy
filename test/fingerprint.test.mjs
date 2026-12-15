@@ -18,6 +18,16 @@ async function firstRequest(s) {
   return s.mock.seen;
 }
 
+test('CLI 1.96.2 默认 v1 路由：指纹、生命周期与生成端点可用', async () => {
+  const s = await setup({ env: { CC_UPSTREAM_API_PREFIX: '/v1' } });
+  try {
+    await firstRequest(s);
+    const paths = s.mock.seen.map(x => x.url);
+    assert.ok(paths.includes('/v1/fingerprint/record'));
+    assert.ok(paths.includes('/v1/lifecycle-events'));
+    assert.ok(paths.includes('/v1/generate'));
+  } finally { await s.close(); }
+});
 test('初始化会发出 fingerprint/record 与 lifecycle-events 两条预请求', async () => {
   const s = await setup();
   try {
